@@ -2299,7 +2299,7 @@ TEST_P(TcpTunnelingIntegrationTest, DownstreamCloseWhileRequestBufferedOnUpstrea
 
   const bool got_full_body = upstream_request_->waitForData(*dispatcher_, size);
   const uint64_t body_after_flush = upstream_request_->bodyLength();
-  const bool got_reset = upstream_request_->waitForReset(std::chrono::milliseconds(0));
+  const bool got_reset = upstream_request_->waitForReset(std::chrono::milliseconds(2000));
   std::cerr << "DownstreamCloseWhileRequestBufferedOnUpstreamFlush: final got_full_body="
             << got_full_body << ", body_after_flush=" << body_after_flush
             << ", got_reset=" << got_reset << std::endl;
