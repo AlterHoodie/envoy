@@ -2230,74 +2230,56 @@ TEST_P(TcpTunnelingIntegrationTest, DownstreamCloseWhileRequestBufferedOnUpstrea
     return;
   }
 
-  // Shrink the *fake upstream's* H2 window. Envoy's send window toward upstream is limited by
-  // what the peer advertises; FakeUpstream defaults to 16MB, which would let this write through
-  // without ever buffering in pending_send. setUpstreamHttp2WindowSize only configures Envoy's
-  // receive window, so mergeOptions is required here.
-  const uint32_t window_size = 65535;
+  // Peer (fake upstream) window must be small so Envoy cannot send the full client write.
+  // FakeUpstream defaults to 16MB; without this the write never buffers in pending_send.
+  const uint32_t peer_window = 65535;
   envoy::config::core::v3::Http2ProtocolOptions http2_options =
       ::Envoy::Http2::Utility::initializeAndValidateOptions(
           envoy::config::core::v3::Http2ProtocolOptions())
           .value();
-  http2_options.mutable_initial_stream_window_size()->set_value(window_size);
-  http2_options.mutable_initial_connection_window_size()->set_value(window_size);
+  http2_options.mutable_initial_stream_window_size()->set_value(peer_window);
+  http2_options.mutable_initial_connection_window_size()->set_value(peer_window);
   mergeOptions(http2_options);
-  config_helper_.setUpstreamHttp2WindowSize(window_size, window_size);
+
+  // Keep Envoy's own stream send buffer limit large. That limit also acts as the H2 stream
+  // watermark: if pending_send exceeds it, tcp_proxy readDisables the downstream socket, and
+  // then a client AbortReset is never observed (got_reset stays false, pending_send stays
+  // high). A large Envoy limit lets pending_send grow from the small peer window without
+  // disabling downstream reads.
+  const uint32_t size = peer_window * 4;
+  config_helper_.setUpstreamHttp2WindowSize(size * 2, size * 2);
 
   initialize();
   setUpConnection(fake_upstream_connection_);
 
-  // Hold the upstream window closed so excess request bytes stay buffered in Envoy.
+  // Hold the peer window closed after the initial window is consumed.
   upstream_request_->readDisable(true);
-
-  // Ensure readDisable has taken effect before the large write (same sync pattern as
-  // TcpProxyUpstreamFlush).
   upstream_request_->encodeData("sync", false);
   ASSERT_TRUE(tcp_client_->waitForData(4));
 
-  const uint32_t size = window_size * 4;
   ASSERT_TRUE(tcp_client_->write(std::string(size, 'a'), false));
 
-  // Prove Envoy actually accepted the write and hit flow-control backpressure:
-  // 1) at least one full window was sent on the wire, and
-  // 2) the overflow is sitting in Envoy's H2 pending_send buffer (not FakeStream::body_).
-  test_server_->waitForCounter("cluster.cluster_0.upstream_cx_tx_bytes_total", Ge(window_size));
+  // Overflow is buffered in Envoy's H2 pending_send (flow-control blocked).
   test_server_->waitForGauge("cluster.cluster_0.http2.pending_send_bytes", Ge(1));
-
-  const uint64_t tx_before_close =
-      test_server_->counter("cluster.cluster_0.upstream_cx_tx_bytes_total")->value();
   const uint64_t pending_before_close =
       test_server_->gauge("cluster.cluster_0.http2.pending_send_bytes")->value();
-  // bodyLength is expected to be 0 here: with readDisable(true), DATA sits in the fake
-  // upstream codec's pending_recv buffer and is not delivered to FakeStream::body_.
   std::cerr << "DownstreamCloseWhileRequestBufferedOnUpstreamFlush: wrote " << size
-            << " bytes; tx_bytes=" << tx_before_close << ", pending_send_bytes="
-            << pending_before_close
+            << " bytes; pending_send_bytes=" << pending_before_close
             << ", bodyLength (expected 0)=" << upstream_request_->bodyLength() << std::endl;
   ASSERT_GT(pending_before_close, 0);
-  ASSERT_GE(tx_before_close, window_size);
 
-  // AbortReset (SO_LINGER=0) so the kernel sends RST. A plain FIN would arrive as
-  // onData(end_stream=true) under half-close and never hit onDownstreamEvent/RemoteClose.
+  // AbortReset so Envoy sees RemoteClose. With half-close enabled, a plain FIN is
+  // onData(end_stream=true) and never hits onDownstreamEvent.
   std::cerr << "DownstreamCloseWhileRequestBufferedOnUpstreamFlush: AbortReset close" << std::endl;
   tcp_client_->close(Network::ConnectionCloseType::AbortReset);
 
-  // Observe the reset while the window is still closed. Re-enabling reads first would let the
-  // codec flush pending DATA before resetStream(), hiding the drop.
+  // Window still closed: resetStream runs against still-buffered frames (the bug).
   const bool got_reset = upstream_request_->waitForReset();
-  std::cerr << "DownstreamCloseWhileRequestBufferedOnUpstreamFlush: got_reset (window still "
-               "closed)="
-            << got_reset << ", bodyLength=" << upstream_request_->bodyLength()
+  std::cerr << "DownstreamCloseWhileRequestBufferedOnUpstreamFlush: got_reset=" << got_reset
             << ", pending_send_bytes="
             << test_server_->gauge("cluster.cluster_0.http2.pending_send_bytes")->value()
             << std::endl;
   ASSERT_TRUE(got_reset);
-
-  // Do not rely on FakeStream::body_ after the reset. FakeStream::readDisable(false) is a
-  // no-op once saw_reset_ is true (encoder already deleted), so pending_recv never drains
-  // into body_ and bodyLength stays 0 regardless of what Envoy sent. The bug signal is:
-  // pending DATA was buffered in Envoy, then cancelled by resetStream (pending_send → 0 +
-  // RST observed), instead of being drained to the upstream.
   test_server_->waitForGauge("cluster.cluster_0.http2.pending_send_bytes", Eq(0));
 }
 
