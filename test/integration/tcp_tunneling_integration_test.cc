@@ -2256,9 +2256,23 @@ TEST_P(TcpTunnelingIntegrationTest, DownstreamCloseWhileRequestBufferedOnUpstrea
   std::string data(size, 'a');
   ASSERT_TRUE(tcp_client_->write(data, false));
 
+  // Give the upstream a moment to accept whatever fits in the H2 window, then snapshot how much
+  // has arrived *before* the downstream close. With flow control engaged this should be near
+  // window_size, not the full |size|.
+  ASSERT_TRUE(upstream_request_->waitForData(*dispatcher_, 1));
+  const uint64_t body_before_close = upstream_request_->bodyLength();
+  ENVOY_LOG_MISC(warn,
+                 "DownstreamCloseWhileRequestBufferedOnUpstreamFlush: after client write, "
+                 "body_before_close={}, expected_total={}, window_size={}",
+                 body_before_close, size, window_size);
+
   // The downstream client now closes while some request bytes are still buffered (blocked on
   // flow control). This is the trigger from the issue. Today, HttpUpstream::onDownstreamEvent
   // will immediately reset the stream here, dropping the buffered bytes.
+  //
+  // Use Abort (RST) rather than the default NoFlush (FIN) close: with half-close enabled on this
+  // fixture, a plain FIN is delivered as onData(end_stream=true) and never hits onDownstreamEvent.
+  ENVOY_LOG_MISC(warn, "DownstreamCloseWhileRequestBufferedOnUpstreamFlush: Abort close");
   tcp_client_->close(Network::ConnectionCloseType::Abort);
 
   // Let the upstream catch up on reading; if drain worked correctly, all previously-buffered
@@ -2266,8 +2280,15 @@ TEST_P(TcpTunnelingIntegrationTest, DownstreamCloseWhileRequestBufferedOnUpstrea
   upstream_request_->readDisable(false);
 
   // Desired behavior: the full request body eventually arrives, with no premature reset.
-  ASSERT_TRUE(upstream_request_->waitForData(*dispatcher_, size));
-  EXPECT_FALSE(upstream_request_->waitForReset(std::chrono::milliseconds(0)));
+  const bool got_full_body = upstream_request_->waitForData(*dispatcher_, size);
+  const uint64_t body_after_flush = upstream_request_->bodyLength();
+  const bool got_reset = upstream_request_->waitForReset(std::chrono::milliseconds(0));
+  ENVOY_LOG_MISC(warn,
+                 "DownstreamCloseWhileRequestBufferedOnUpstreamFlush: after readDisable(false), "
+                 "got_full_body={}, body_after_flush={}, got_reset={}",
+                 got_full_body, body_after_flush, got_reset);
+  ASSERT_TRUE(got_full_body);
+  EXPECT_FALSE(got_reset);
 }
 
 // Test that h2/h3 connection is reused.

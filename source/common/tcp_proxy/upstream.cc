@@ -4,6 +4,7 @@
 #include "envoy/http/header_map.h"
 #include "envoy/upstream/cluster_manager.h"
 
+#include "source/common/common/logger.h"
 #include "source/common/http/codec_client.h"
 #include "source/common/http/codes.h"
 #include "source/common/http/header_map_impl.h"
@@ -225,6 +226,10 @@ void HttpUpstream::encodeData(Buffer::Instance& data, bool end_stream) {
   if (!request_encoder_) {
     return;
   }
+  ENVOY_LOG_MISC(warn,
+                 "HttpUpstream::encodeData: {} bytes, end_stream={}, write_half_closed_={}, "
+                 "read_half_closed_={}",
+                 data.length(), end_stream, write_half_closed_, read_half_closed_);
   auto codec = type_;
   request_encoder_->encodeData(data, end_stream);
 
@@ -247,6 +252,11 @@ void HttpUpstream::addBytesSentCallback(Network::Connection::BytesSentCb) {
 
 Tcp::ConnectionPool::ConnectionData*
 HttpUpstream::onDownstreamEvent(Network::ConnectionEvent event, absl::string_view /*details*/) {
+  ENVOY_LOG_MISC(warn,
+                 "HttpUpstream::onDownstreamEvent: event={}, write_half_closed_={}, "
+                 "read_half_closed_={}, has_encoder={}",
+                 static_cast<int>(event), write_half_closed_, read_half_closed_,
+                 request_encoder_ != nullptr);
   if (event == Network::ConnectionEvent::LocalClose ||
       event == Network::ConnectionEvent::RemoteClose) {
     resetEncoder(Network::ConnectionEvent::LocalClose, false);
@@ -288,10 +298,19 @@ void HttpUpstream::onBelowWriteBufferLowWatermark() {
 
 void HttpUpstream::resetEncoder(Network::ConnectionEvent event, bool inform_downstream) {
   if (!request_encoder_) {
+    ENVOY_LOG_MISC(warn, "HttpUpstream::resetEncoder: no encoder (already reset), event={}, "
+                         "inform_downstream={}",
+                   static_cast<int>(event), inform_downstream);
     return;
   }
+  const bool will_reset_stream = !write_half_closed_ || !read_half_closed_;
+  ENVOY_LOG_MISC(warn,
+                 "HttpUpstream::resetEncoder: event={}, inform_downstream={}, "
+                 "write_half_closed_={}, read_half_closed_={}, will_reset_stream={}",
+                 static_cast<int>(event), inform_downstream, write_half_closed_, read_half_closed_,
+                 will_reset_stream);
   request_encoder_->getStream().removeCallbacks(*this);
-  if (!write_half_closed_ || !read_half_closed_) {
+  if (will_reset_stream) {
     request_encoder_->getStream().resetStream(Http::StreamResetReason::LocalReset);
   }
   request_encoder_ = nullptr;
