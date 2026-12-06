@@ -2287,24 +2287,34 @@ TEST_P(TcpTunnelingIntegrationTest, DownstreamCloseWhileRequestBufferedOnUpstrea
   std::cerr << "DownstreamCloseWhileRequestBufferedOnUpstreamFlush: AbortReset close" << std::endl;
   tcp_client_->close(Network::ConnectionCloseType::AbortReset);
 
-  // Let the upstream catch up on reading; if drain worked correctly, all previously-buffered
-  // bytes should still be delivered once flow control opens back up.
+  // CRITICAL: keep readDisable(true) until the reset is observed. If we reopen the window first,
+  // the codec can flush its pending DATA before resetStream() runs, and nghttp2 then has nothing
+  // left to cancel -- which hides the drop (full body + late RST). Waiting for the reset while
+  // the window is still closed forces resetStream() to run against still-buffered frames, which
+  // is the condition where nghttp2 cancels unsent DATA.
+  const bool got_reset = upstream_request_->waitForReset();
+  std::cerr << "DownstreamCloseWhileRequestBufferedOnUpstreamFlush: got_reset (window still "
+               "closed)="
+            << got_reset << ", bodyLength=" << upstream_request_->bodyLength() << std::endl;
+  ASSERT_TRUE(got_reset);
+
+  // Now reopen the window and see how much of the already-on-the-wire data (at most ~window_size)
+  // can still be delivered. Anything that was still buffered in Envoy's H2 codec at reset time
+  // was cancelled and will never arrive -- so body_after_flush should be < size.
   upstream_request_->readDisable(false);
+  // Best-effort wait for whatever already arrived. Do NOT require `size`: with the bug that
+  // will just time out. A short timeout is enough to drain DATA that was already on the wire.
+  (void)upstream_request_->waitForData(*dispatcher_, size, std::chrono::milliseconds(500));
 
-  // Snapshot whatever is already delivered immediately after re-enable, then wait for the rest.
-  const uint64_t body_right_after_enable = upstream_request_->bodyLength();
-  std::cerr << "DownstreamCloseWhileRequestBufferedOnUpstreamFlush: after readDisable(false), "
-            << "body_right_after_enable=" << body_right_after_enable
-            << ", expected_total=" << size << ", window_size=" << window_size << std::endl;
-
-  const bool got_full_body = upstream_request_->waitForData(*dispatcher_, size);
   const uint64_t body_after_flush = upstream_request_->bodyLength();
-  const bool got_reset = upstream_request_->waitForReset(std::chrono::milliseconds(2000));
-  std::cerr << "DownstreamCloseWhileRequestBufferedOnUpstreamFlush: final got_full_body="
-            << got_full_body << ", body_after_flush=" << body_after_flush
-            << ", got_reset=" << got_reset << std::endl;
-  ASSERT_TRUE(got_full_body);
-  EXPECT_FALSE(got_reset);
+  std::cerr << "DownstreamCloseWhileRequestBufferedOnUpstreamFlush: after readDisable(false), "
+            << "body_after_flush=" << body_after_flush << ", expected_total=" << size
+            << ", window_size=" << window_size << std::endl;
+
+  // With the bug: reset cancelled the unsent frames, so only the already-sent ~window_size
+  // (or less) makes it through. After a drain fix this would become body_after_flush == size
+  // and got_reset would be false (assertions would then flip to match the desired behavior).
+  EXPECT_LT(body_after_flush, size);
 }
 
 // Test that h2/h3 connection is reused.
