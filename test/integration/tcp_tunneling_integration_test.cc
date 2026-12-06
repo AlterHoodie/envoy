@@ -2256,6 +2256,16 @@ TEST_P(TcpTunnelingIntegrationTest, DownstreamCloseWhileRequestBufferedOnUpstrea
   const uint32_t size = window_size * 4;
   std::string data(size, 'a');
   ASSERT_TRUE(tcp_client_->write(data, false));
+
+  // Wait until Envoy has actually read+processed the write and pushed window_size bytes onto
+  // the wire toward the (read-disabled) upstream. This proves the write was handled by Envoy's
+  // dispatcher as its own event (not merely queued in the kernel socket buffer alongside the
+  // close below), and that the HTTP/2 stream window is now exhausted, so the remaining bytes
+  // are genuinely buffered inside Envoy's codec. Without this wait, the write and the abort
+  // below can race and get coalesced by the OS/dispatcher into a single onData(end_stream=true)
+  // event, which bypasses the reset path entirely and makes this test a no-op.
+  test_server_->waitForCounter("cluster.cluster_0.upstream_cx_tx_bytes_total", Ge(window_size));
+
   // Do not waitForData while readDisable(true): the fake upstream H2 codec buffers inbound DATA
   // and does not deliver it to FakeStream::body_ until reads are re-enabled.
   std::cerr << "DownstreamCloseWhileRequestBufferedOnUpstreamFlush: wrote " << size
