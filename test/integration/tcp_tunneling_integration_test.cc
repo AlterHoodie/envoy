@@ -1,4 +1,5 @@
 #include <chrono>
+#include <iostream>
 #include <memory>
 
 #include "envoy/config/bootstrap/v3/bootstrap.pb.h"
@@ -2257,10 +2258,9 @@ TEST_P(TcpTunnelingIntegrationTest, DownstreamCloseWhileRequestBufferedOnUpstrea
   ASSERT_TRUE(tcp_client_->write(data, false));
   // Do not waitForData while readDisable(true): the fake upstream H2 codec buffers inbound DATA
   // and does not deliver it to FakeStream::body_ until reads are re-enabled.
-  ENVOY_LOG_MISC(warn,
-                 "DownstreamCloseWhileRequestBufferedOnUpstreamFlush: wrote {} bytes with "
-                 "upstream readDisable(true); bodyLength before close (expected 0)={}",
-                 size, upstream_request_->bodyLength());
+  std::cerr << "DownstreamCloseWhileRequestBufferedOnUpstreamFlush: wrote " << size
+            << " bytes with upstream readDisable(true); bodyLength before close (expected 0)="
+            << upstream_request_->bodyLength() << std::endl;
 
   // The downstream client now closes while some request bytes are still buffered (blocked on
   // flow control). This is the trigger from the issue. Today, HttpUpstream::onDownstreamEvent
@@ -2268,7 +2268,7 @@ TEST_P(TcpTunnelingIntegrationTest, DownstreamCloseWhileRequestBufferedOnUpstrea
   //
   // Use Abort (RST) rather than the default NoFlush (FIN) close: with half-close enabled on this
   // fixture, a plain FIN is delivered as onData(end_stream=true) and never hits onDownstreamEvent.
-  ENVOY_LOG_MISC(warn, "DownstreamCloseWhileRequestBufferedOnUpstreamFlush: Abort close");
+  std::cerr << "DownstreamCloseWhileRequestBufferedOnUpstreamFlush: Abort close" << std::endl;
   tcp_client_->close(Network::ConnectionCloseType::Abort);
 
   // Let the upstream catch up on reading; if drain worked correctly, all previously-buffered
@@ -2277,18 +2277,16 @@ TEST_P(TcpTunnelingIntegrationTest, DownstreamCloseWhileRequestBufferedOnUpstrea
 
   // Snapshot whatever is already delivered immediately after re-enable, then wait for the rest.
   const uint64_t body_right_after_enable = upstream_request_->bodyLength();
-  ENVOY_LOG_MISC(warn,
-                 "DownstreamCloseWhileRequestBufferedOnUpstreamFlush: after readDisable(false), "
-                 "body_right_after_enable={}, expected_total={}, window_size={}",
-                 body_right_after_enable, size, window_size);
+  std::cerr << "DownstreamCloseWhileRequestBufferedOnUpstreamFlush: after readDisable(false), "
+            << "body_right_after_enable=" << body_right_after_enable
+            << ", expected_total=" << size << ", window_size=" << window_size << std::endl;
 
   const bool got_full_body = upstream_request_->waitForData(*dispatcher_, size);
   const uint64_t body_after_flush = upstream_request_->bodyLength();
   const bool got_reset = upstream_request_->waitForReset(std::chrono::milliseconds(0));
-  ENVOY_LOG_MISC(warn,
-                 "DownstreamCloseWhileRequestBufferedOnUpstreamFlush: final "
-                 "got_full_body={}, body_after_flush={}, got_reset={}",
-                 got_full_body, body_after_flush, got_reset);
+  std::cerr << "DownstreamCloseWhileRequestBufferedOnUpstreamFlush: final got_full_body="
+            << got_full_body << ", body_after_flush=" << body_after_flush
+            << ", got_reset=" << got_reset << std::endl;
   ASSERT_TRUE(got_full_body);
   EXPECT_FALSE(got_reset);
 }
