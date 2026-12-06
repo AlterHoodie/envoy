@@ -302,6 +302,9 @@ private:
   bool read_half_closed_{};
   bool write_half_closed_{};
   uint64_t tunnel_response_status_{0};
+  // Body bytes passed to encodeData(). On reset, any portion still buffered in the
+  // codec (flow-control) is dropped; this is an upper bound on that dropped length.
+  uint64_t body_bytes_encoded_{0};
 
   // Used to defer onGenericPoolReady and onGenericPoolFailure to the reception
   // of the CONNECT response or the resetEncoder.

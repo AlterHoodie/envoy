@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <iostream>
 #include <memory>
 #include <ostream>
 #include <vector>
@@ -864,6 +865,11 @@ void ConnectionImpl::ServerStreamImpl::resetStream(StreamResetReason reason) {
 
 void ConnectionImpl::StreamImpl::resetStream(StreamResetReason reason) {
   reset_reason_ = reason;
+
+  // Debug for tcp_proxy CONNECT drain (#49118): pending_send is the body that will be
+  // cancelled and never reach the peer. sent_body ~= HttpUpstream body_bytes_encoded - dropped.
+  std::cerr << "http2::resetStream stream_id=" << stream_id_
+            << " dropped_pending_send=" << pending_send_data_->length() << std::endl;
 
   // Higher layers expect calling resetStream() to immediately raise reset callbacks.
   runResetCallbacks(reason, absl::string_view());

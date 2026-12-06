@@ -1,5 +1,7 @@
 #include "source/common/tcp_proxy/upstream.h"
 
+#include <iostream>
+
 #include "envoy/common/platform.h"
 #include "envoy/http/header_map.h"
 #include "envoy/upstream/cluster_manager.h"
@@ -226,6 +228,7 @@ void HttpUpstream::encodeData(Buffer::Instance& data, bool end_stream) {
   if (!request_encoder_) {
     return;
   }
+  body_bytes_encoded_ += data.length();
   auto codec = type_;
   request_encoder_->encodeData(data, end_stream);
 
@@ -293,6 +296,14 @@ void HttpUpstream::resetEncoder(Network::ConnectionEvent event, bool inform_down
   }
   request_encoder_->getStream().removeCallbacks(*this);
   if (!write_half_closed_ || !read_half_closed_) {
+    // body_bytes_encoded_ = total CONNECT body passed to the codec.
+    // http2::resetStream logs dropped_pending_send (still buffered / cancelled).
+    // sent_body ~= body_bytes_encoded_ - dropped_pending_send.
+    std::cerr << "HttpUpstream resetting CONNECT stream: body_bytes_encoded="
+              << body_bytes_encoded_ << " (sent ~= encoded - dropped_pending_send from next line)"
+              << ", write_half_closed_=" << write_half_closed_
+              << ", read_half_closed_=" << read_half_closed_
+              << ", inform_downstream=" << inform_downstream << std::endl;
     request_encoder_->getStream().resetStream(Http::StreamResetReason::LocalReset);
   }
   request_encoder_ = nullptr;
