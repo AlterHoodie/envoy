@@ -2221,8 +2221,8 @@ TEST_P(TcpTunnelingIntegrationTest, TcpProxyUpstreamFlush) {
 // immediately resets the stream instead of draining like TcpUpstream (FlushWrite + Drainer).
 // The buffered DATA is dropped and the upstream sees RST_STREAM.
 //
-// This test currently asserts the buggy behavior. Once HttpUpstream gains a drain path, flip
-// the expectations: no reset, and bodyLength == size.
+// This test currently asserts the buggy behavior (RST while pending_send_bytes > 0). Once
+// HttpUpstream gains a drain path, flip expectations: no reset, and pending DATA is flushed.
 TEST_P(TcpTunnelingIntegrationTest, DownstreamCloseWhileRequestBufferedOnUpstreamFlush) {
   if (upstreamProtocol() != Http::CodecType::HTTP2) {
     return;
@@ -2246,15 +2246,24 @@ TEST_P(TcpTunnelingIntegrationTest, DownstreamCloseWhileRequestBufferedOnUpstrea
   const uint32_t size = window_size * 4;
   ASSERT_TRUE(tcp_client_->write(std::string(size, 'a'), false));
 
-  // Wait until Envoy has sent a full window's worth upstream, proving the remaining bytes are
-  // buffered in the H2 codec (not still sitting in the kernel socket buffer).
+  // Prove Envoy actually accepted the write and hit flow-control backpressure:
+  // 1) at least one full window was sent on the wire, and
+  // 2) the overflow is sitting in Envoy's H2 pending_send buffer (not FakeStream::body_).
   test_server_->waitForCounter("cluster.cluster_0.upstream_cx_tx_bytes_total", Ge(window_size));
+  test_server_->waitForGauge("cluster.cluster_0.http2.pending_send_bytes", Ge(1));
 
-  // Do not waitForData while readDisable(true): the fake upstream H2 codec buffers inbound DATA
-  // and does not deliver it to FakeStream::body_ until reads are re-enabled.
+  const uint64_t tx_before_close =
+      test_server_->counter("cluster.cluster_0.upstream_cx_tx_bytes_total")->value();
+  const uint64_t pending_before_close =
+      test_server_->gauge("cluster.cluster_0.http2.pending_send_bytes")->value();
+  // bodyLength is expected to be 0 here: with readDisable(true), DATA sits in the fake
+  // upstream codec's pending_recv buffer and is not delivered to FakeStream::body_.
   std::cerr << "DownstreamCloseWhileRequestBufferedOnUpstreamFlush: wrote " << size
-            << " bytes with upstream readDisable(true); bodyLength before close (expected 0)="
-            << upstream_request_->bodyLength() << std::endl;
+            << " bytes; tx_bytes=" << tx_before_close << ", pending_send_bytes="
+            << pending_before_close
+            << ", bodyLength (expected 0)=" << upstream_request_->bodyLength() << std::endl;
+  ASSERT_GT(pending_before_close, 0);
+  ASSERT_GE(tx_before_close, window_size);
 
   // AbortReset (SO_LINGER=0) so the kernel sends RST. A plain FIN would arrive as
   // onData(end_stream=true) under half-close and never hit onDownstreamEvent/RemoteClose.
@@ -2266,19 +2275,18 @@ TEST_P(TcpTunnelingIntegrationTest, DownstreamCloseWhileRequestBufferedOnUpstrea
   const bool got_reset = upstream_request_->waitForReset();
   std::cerr << "DownstreamCloseWhileRequestBufferedOnUpstreamFlush: got_reset (window still "
                "closed)="
-            << got_reset << ", bodyLength=" << upstream_request_->bodyLength() << std::endl;
+            << got_reset << ", bodyLength=" << upstream_request_->bodyLength()
+            << ", pending_send_bytes="
+            << test_server_->gauge("cluster.cluster_0.http2.pending_send_bytes")->value()
+            << std::endl;
   ASSERT_TRUE(got_reset);
 
-  // Reopen the window and drain whatever was already on the wire (~window_size). Bytes that
-  // were still buffered in Envoy at reset time were cancelled and never arrive.
-  upstream_request_->readDisable(false);
-  (void)upstream_request_->waitForData(*dispatcher_, size, std::chrono::milliseconds(500));
-
-  const uint64_t body_after_flush = upstream_request_->bodyLength();
-  std::cerr << "DownstreamCloseWhileRequestBufferedOnUpstreamFlush: after readDisable(false), "
-            << "body_after_flush=" << body_after_flush << ", expected_total=" << size
-            << ", window_size=" << window_size << std::endl;
-  EXPECT_LT(body_after_flush, size);
+  // Do not rely on FakeStream::body_ after the reset. FakeStream::readDisable(false) is a
+  // no-op once saw_reset_ is true (encoder already deleted), so pending_recv never drains
+  // into body_ and bodyLength stays 0 regardless of what Envoy sent. The bug signal is:
+  // pending DATA was buffered in Envoy, then cancelled by resetStream (pending_send → 0 +
+  // RST observed), instead of being drained to the upstream.
+  test_server_->waitForGauge("cluster.cluster_0.http2.pending_send_bytes", Eq(0));
 }
 
 // Test that h2/h3 connection is reused.
