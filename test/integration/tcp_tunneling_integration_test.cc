@@ -2215,55 +2215,39 @@ TEST_P(TcpTunnelingIntegrationTest, TcpProxyUpstreamFlush) {
   }
 }
 
-// when the downstream TCP
-// connection closes while some already-accepted request bytes are still buffered on the
+// Repro for https://github.com/envoyproxy/envoy/issues/49118:
+// When the downstream TCP connection closes while request bytes are still buffered on the
 // upstream HTTP/2 CONNECT stream (blocked by flow control), HttpUpstream::onDownstreamEvent
-// resets the stream immediately instead of draining it. That drops the buffered bytes and the
-// upstream observes RST_STREAM instead of the full request body + a clean end_stream.
+// immediately resets the stream instead of draining like TcpUpstream (FlushWrite + Drainer).
+// The buffered DATA is dropped and the upstream sees RST_STREAM.
 //
-// With the bug present, this test is expected to fail: waitForData(size) will not observe the
-// full payload (some bytes blocked by flow control are dropped by the reset), and/or
-// upstream_request_->waitForReset() will succeed when it should not. Once HttpUpstream gains a
-// drain path (mirroring TcpUpstream's FlushWrite + Drainer), this test should pass.
+// This test currently asserts the buggy behavior. Once HttpUpstream gains a drain path, flip
+// the expectations: no reset, and bodyLength == size.
 TEST_P(TcpTunnelingIntegrationTest, DownstreamCloseWhileRequestBufferedOnUpstreamFlush) {
   if (upstreamProtocol() != Http::CodecType::HTTP2) {
     return;
   }
 
-  // Use a small upstream HTTP/2 window so that a write larger than the window gets buffered
-  // inside Envoy's HTTP/2 codec (on the request/CONNECT stream)
-  const uint32_t window_size = 65535; // Default minimum H2 stream/connection window.
+  // Small H2 window so a larger client write overflows into Envoy's codec send buffer.
+  const uint32_t window_size = 65535;
   config_helper_.setUpstreamHttp2WindowSize(window_size, window_size);
 
   initialize();
-
   setUpConnection(fake_upstream_connection_);
 
-  // Stop the upstream from reading the CONNECT request body. Combined with the small window
-  // above, this guarantees that once the client write exceeds the window, the remaining bytes
-  // stay buffered inside Envoy rather than being delivered to upstream_request_.
+  // Hold the upstream window closed so excess request bytes stay buffered in Envoy.
   upstream_request_->readDisable(true);
 
-  // Synchronization only, mirroring TcpProxyUpstreamFlush above: prove that readDisable(true)
-  // has actually taken effect on the fake upstream's dispatcher thread before writing more than
-  // the window allows below. Without this, the write can race ahead of readDisable and flow
-  // through before backpressure ever engages, making the test a no-op.
+  // Ensure readDisable has taken effect before the large write (same sync pattern as
+  // TcpProxyUpstreamFlush).
   upstream_request_->encodeData("sync", false);
   ASSERT_TRUE(tcp_client_->waitForData(4));
 
-  // Write more than the stream window. Some of this will be sent immediately (up to the window)
-  // and the rest will be buffered in Envoy's HTTP/2 codec send buffer, blocked on flow control.
   const uint32_t size = window_size * 4;
-  std::string data(size, 'a');
-  ASSERT_TRUE(tcp_client_->write(data, false));
+  ASSERT_TRUE(tcp_client_->write(std::string(size, 'a'), false));
 
-  // Wait until Envoy has actually read+processed the write and pushed window_size bytes onto
-  // the wire toward the (read-disabled) upstream. This proves the write was handled by Envoy's
-  // dispatcher as its own event (not merely queued in the kernel socket buffer alongside the
-  // close below), and that the HTTP/2 stream window is now exhausted, so the remaining bytes
-  // are genuinely buffered inside Envoy's codec. Without this wait, the write and the abort
-  // below can race and get coalesced by the OS/dispatcher into a single onData(end_stream=true)
-  // event, which bypasses the reset path entirely and makes this test a no-op.
+  // Wait until Envoy has sent a full window's worth upstream, proving the remaining bytes are
+  // buffered in the H2 codec (not still sitting in the kernel socket buffer).
   test_server_->waitForCounter("cluster.cluster_0.upstream_cx_tx_bytes_total", Ge(window_size));
 
   // Do not waitForData while readDisable(true): the fake upstream H2 codec buffers inbound DATA
@@ -2272,48 +2256,28 @@ TEST_P(TcpTunnelingIntegrationTest, DownstreamCloseWhileRequestBufferedOnUpstrea
             << " bytes with upstream readDisable(true); bodyLength before close (expected 0)="
             << upstream_request_->bodyLength() << std::endl;
 
-  // The downstream client now closes while some request bytes are still buffered (blocked on
-  // flow control). This is the trigger from the issue. Today, HttpUpstream::onDownstreamEvent
-  // will immediately reset the stream here, dropping the buffered bytes.
-  //
-  // Use AbortReset rather than Abort or the default NoFlush (FIN) close. Plain Abort does not
-  // force SO_LINGER=0, so once all written bytes have already been ACKed by the kernel (as they
-  // have been here), it closes the socket with an ordinary FIN -- which, with half-close
-  // semantics, is delivered to Envoy as onData(end_stream=true) and never reaches
-  // onDownstreamEvent at all. AbortReset explicitly marks the close as a reset
-  // (ConnectionImpl::close() sets DetectedCloseType::LocalReset and calls
-  // socket_->setAbortiveClose(), i.e. SO_LINGER=0) so the kernel sends a real RST, which Envoy
-  // observes as a socket error and correctly routes through onDownstreamEvent/RemoteClose.
+  // AbortReset (SO_LINGER=0) so the kernel sends RST. A plain FIN would arrive as
+  // onData(end_stream=true) under half-close and never hit onDownstreamEvent/RemoteClose.
   std::cerr << "DownstreamCloseWhileRequestBufferedOnUpstreamFlush: AbortReset close" << std::endl;
   tcp_client_->close(Network::ConnectionCloseType::AbortReset);
 
-  // CRITICAL: keep readDisable(true) until the reset is observed. If we reopen the window first,
-  // the codec can flush its pending DATA before resetStream() runs, and nghttp2 then has nothing
-  // left to cancel -- which hides the drop (full body + late RST). Waiting for the reset while
-  // the window is still closed forces resetStream() to run against still-buffered frames, which
-  // is the condition where nghttp2 cancels unsent DATA.
+  // Observe the reset while the window is still closed. Re-enabling reads first would let the
+  // codec flush pending DATA before resetStream(), hiding the drop.
   const bool got_reset = upstream_request_->waitForReset();
   std::cerr << "DownstreamCloseWhileRequestBufferedOnUpstreamFlush: got_reset (window still "
                "closed)="
             << got_reset << ", bodyLength=" << upstream_request_->bodyLength() << std::endl;
   ASSERT_TRUE(got_reset);
 
-  // Now reopen the window and see how much of the already-on-the-wire data (at most ~window_size)
-  // can still be delivered. Anything that was still buffered in Envoy's H2 codec at reset time
-  // was cancelled and will never arrive -- so body_after_flush should be < size.
+  // Reopen the window and drain whatever was already on the wire (~window_size). Bytes that
+  // were still buffered in Envoy at reset time were cancelled and never arrive.
   upstream_request_->readDisable(false);
-  // Best-effort wait for whatever already arrived. Do NOT require `size`: with the bug that
-  // will just time out. A short timeout is enough to drain DATA that was already on the wire.
   (void)upstream_request_->waitForData(*dispatcher_, size, std::chrono::milliseconds(500));
 
   const uint64_t body_after_flush = upstream_request_->bodyLength();
   std::cerr << "DownstreamCloseWhileRequestBufferedOnUpstreamFlush: after readDisable(false), "
             << "body_after_flush=" << body_after_flush << ", expected_total=" << size
             << ", window_size=" << window_size << std::endl;
-
-  // With the bug: reset cancelled the unsent frames, so only the already-sent ~window_size
-  // (or less) makes it through. After a drain fix this would become body_after_flush == size
-  // and got_reset would be false (assertions would then flip to match the desired behavior).
   EXPECT_LT(body_after_flush, size);
 }
 
