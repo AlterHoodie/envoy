@@ -2276,10 +2276,16 @@ TEST_P(TcpTunnelingIntegrationTest, DownstreamCloseWhileRequestBufferedOnUpstrea
   // flow control). This is the trigger from the issue. Today, HttpUpstream::onDownstreamEvent
   // will immediately reset the stream here, dropping the buffered bytes.
   //
-  // Use Abort (RST) rather than the default NoFlush (FIN) close: with half-close enabled on this
-  // fixture, a plain FIN is delivered as onData(end_stream=true) and never hits onDownstreamEvent.
-  std::cerr << "DownstreamCloseWhileRequestBufferedOnUpstreamFlush: Abort close" << std::endl;
-  tcp_client_->close(Network::ConnectionCloseType::Abort);
+  // Use AbortReset rather than Abort or the default NoFlush (FIN) close. Plain Abort does not
+  // force SO_LINGER=0, so once all written bytes have already been ACKed by the kernel (as they
+  // have been here), it closes the socket with an ordinary FIN -- which, with half-close
+  // semantics, is delivered to Envoy as onData(end_stream=true) and never reaches
+  // onDownstreamEvent at all. AbortReset explicitly marks the close as a reset
+  // (ConnectionImpl::close() sets DetectedCloseType::LocalReset and calls
+  // socket_->setAbortiveClose(), i.e. SO_LINGER=0) so the kernel sends a real RST, which Envoy
+  // observes as a socket error and correctly routes through onDownstreamEvent/RemoteClose.
+  std::cerr << "DownstreamCloseWhileRequestBufferedOnUpstreamFlush: AbortReset close" << std::endl;
+  tcp_client_->close(Network::ConnectionCloseType::AbortReset);
 
   // Let the upstream catch up on reading; if drain worked correctly, all previously-buffered
   // bytes should still be delivered once flow control opens back up.
