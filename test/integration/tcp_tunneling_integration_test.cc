@@ -9,6 +9,8 @@
 #include "envoy/extensions/request_id/uuid/v3/uuid.pb.h"
 #include "envoy/extensions/upstreams/http/tcp/v3/tcp_connection_pool.pb.h"
 
+#include "source/common/http/utility.h"
+
 #include "test/integration/filters/add_header_filter.pb.h"
 #include "test/integration/filters/stop_and_continue_filter_config.pb.h"
 #include "test/integration/http_integration.h"
@@ -2228,8 +2230,18 @@ TEST_P(TcpTunnelingIntegrationTest, DownstreamCloseWhileRequestBufferedOnUpstrea
     return;
   }
 
-  // Small H2 window so a larger client write overflows into Envoy's codec send buffer.
+  // Shrink the *fake upstream's* H2 window. Envoy's send window toward upstream is limited by
+  // what the peer advertises; FakeUpstream defaults to 16MB, which would let this write through
+  // without ever buffering in pending_send. setUpstreamHttp2WindowSize only configures Envoy's
+  // receive window, so mergeOptions is required here.
   const uint32_t window_size = 65535;
+  envoy::config::core::v3::Http2ProtocolOptions http2_options =
+      ::Envoy::Http2::Utility::initializeAndValidateOptions(
+          envoy::config::core::v3::Http2ProtocolOptions())
+          .value();
+  http2_options.mutable_initial_stream_window_size()->set_value(window_size);
+  http2_options.mutable_initial_connection_window_size()->set_value(window_size);
+  mergeOptions(http2_options);
   config_helper_.setUpstreamHttp2WindowSize(window_size, window_size);
 
   initialize();
