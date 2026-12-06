@@ -2255,16 +2255,12 @@ TEST_P(TcpTunnelingIntegrationTest, DownstreamCloseWhileRequestBufferedOnUpstrea
   const uint32_t size = window_size * 4;
   std::string data(size, 'a');
   ASSERT_TRUE(tcp_client_->write(data, false));
-
-  // Give the upstream a moment to accept whatever fits in the H2 window, then snapshot how much
-  // has arrived *before* the downstream close. With flow control engaged this should be near
-  // window_size, not the full |size|.
-  ASSERT_TRUE(upstream_request_->waitForData(*dispatcher_, 1));
-  const uint64_t body_before_close = upstream_request_->bodyLength();
+  // Do not waitForData while readDisable(true): the fake upstream H2 codec buffers inbound DATA
+  // and does not deliver it to FakeStream::body_ until reads are re-enabled.
   ENVOY_LOG_MISC(warn,
-                 "DownstreamCloseWhileRequestBufferedOnUpstreamFlush: after client write, "
-                 "body_before_close={}, expected_total={}, window_size={}",
-                 body_before_close, size, window_size);
+                 "DownstreamCloseWhileRequestBufferedOnUpstreamFlush: wrote {} bytes with "
+                 "upstream readDisable(true); bodyLength before close (expected 0)={}",
+                 size, upstream_request_->bodyLength());
 
   // The downstream client now closes while some request bytes are still buffered (blocked on
   // flow control). This is the trigger from the issue. Today, HttpUpstream::onDownstreamEvent
@@ -2279,12 +2275,18 @@ TEST_P(TcpTunnelingIntegrationTest, DownstreamCloseWhileRequestBufferedOnUpstrea
   // bytes should still be delivered once flow control opens back up.
   upstream_request_->readDisable(false);
 
-  // Desired behavior: the full request body eventually arrives, with no premature reset.
+  // Snapshot whatever is already delivered immediately after re-enable, then wait for the rest.
+  const uint64_t body_right_after_enable = upstream_request_->bodyLength();
+  ENVOY_LOG_MISC(warn,
+                 "DownstreamCloseWhileRequestBufferedOnUpstreamFlush: after readDisable(false), "
+                 "body_right_after_enable={}, expected_total={}, window_size={}",
+                 body_right_after_enable, size, window_size);
+
   const bool got_full_body = upstream_request_->waitForData(*dispatcher_, size);
   const uint64_t body_after_flush = upstream_request_->bodyLength();
   const bool got_reset = upstream_request_->waitForReset(std::chrono::milliseconds(0));
   ENVOY_LOG_MISC(warn,
-                 "DownstreamCloseWhileRequestBufferedOnUpstreamFlush: after readDisable(false), "
+                 "DownstreamCloseWhileRequestBufferedOnUpstreamFlush: final "
                  "got_full_body={}, body_after_flush={}, got_reset={}",
                  got_full_body, body_after_flush, got_reset);
   ASSERT_TRUE(got_full_body);
